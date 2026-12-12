@@ -17,6 +17,7 @@ const fs = require('fs');
 const path = require('path');
 const yargs = require('yargs/yargs');
 const { hideBin } = require('yargs/helpers');
+const { readChromeProfileAuthStatus } = require('./core/clerk-auth');
 // 数据库直接查询
 
 const PROJECT_DIR_DEFAULT = path.join(__dirname, '..');
@@ -69,35 +70,8 @@ function readPoolStats(projectDir) {
   }
 }
 
-function readAuthStatus(projectDir) {
-  const statePath = path.join(projectDir, 'playwright', '.auth', 'state.json');
-  if (!fs.existsSync(statePath)) return { valid: false, reason: 'no state file' };
-  try {
-    const state = JSON.parse(fs.readFileSync(statePath, 'utf-8'));
-    const cookies = state.cookies || [];
-    // 找 Script Snap 相关 cookie 中最早的过期时间
-    const now = Date.now();
-    let earliestExpiry = Infinity;
-    let relevantCount = 0;
-    for (const c of cookies) {
-      if (c.name === '__session' || c.name === '__client' || c.name === '__client_uat') {
-        relevantCount++;
-        if (c.expires && c.expires > 0 && c.expires < earliestExpiry) {
-          earliestExpiry = c.expires;
-        }
-      }
-    }
-    if (relevantCount === 0) return { valid: false, reason: 'no auth cookies found' };
-    const daysLeft = Math.floor((earliestExpiry * 1000 - now) / (1000 * 60 * 60 * 24));
-    return {
-      valid: daysLeft > 7,
-      daysLeft,
-      cookieCount: cookies.length,
-      relevantCookieCount: relevantCount,
-    };
-  } catch {
-    return { valid: false, reason: 'read error' };
-  }
+function readAuthStatus(projectDir, latestMeta = null) {
+  return readChromeProfileAuthStatus({ latestMeta });
 }
 
 // ─── 趋势分析 ──────────────────────────────────────────────────
@@ -122,7 +96,7 @@ function buildStatusCard(projectDir) {
   const meta = readLatestMeta(projectDir);
   const history = readQualityHistory(projectDir);
   const poolStats = readPoolStats(projectDir);
-  const auth = readAuthStatus(projectDir);
+  const auth = readAuthStatus(projectDir, meta);
   const trend = computeTrend(history, 3);
 
   // 最近跑测
@@ -144,6 +118,14 @@ function buildStatusCard(projectDir) {
   // 状态总览
   const isHealthy = lastRun && lastRun.status === 'success' && auth.valid;
   const healthEmoji = isHealthy ? '🟢' : '🟡';
+
+  // Auth 文本摘要
+  const autoRefreshTag = auth.autoRefreshEnabled ? ' | 自动续登: 已启用' : ' | 自动续登: 未配置';
+  const authSummary = auth.valid
+    ? (typeof auth.daysLeft === 'number' && auth.daysLeft >= 0
+        ? `✅ 有效 (剩约 ${auth.daysLeft} 天 / ${auth.sessionMaxDays || 7} 天周期${autoRefreshTag})`
+        : `✅ 待自动续登 (已超 ${auth.sessionMaxDays || 7} 天周期${autoRefreshTag})`)
+    : `⚠️ 需刷新 (${auth.reason || '过期'}${autoRefreshTag})`;
 
   return {
     // 结构化数据（供 JSON 输出）
@@ -168,7 +150,7 @@ function buildStatusCard(projectDir) {
       ``,
       `🔗 URL Pool: ${poolStats ? `总计 ${poolStats.total || 0} | 待消费 ${poolStats.pending || 0} | 已处理 ${poolStats.processed || 0} | 失败 ${poolStats.failed || 0}` : '数据库不可用'}`,
       ``,
-      `🔐 Auth Token: ${auth.valid ? `✅ 有效 (${auth.daysLeft} 天后过期)` : `⚠️ 需刷新 (${auth.reason || '过期'})`}`,
+      `🔐 Auth Token: ${authSummary}`,
       ``,
       `📅 Cron: 每日 09:00 / 14:00 / 19:00 (Asia/Shanghai)`,
       ``,

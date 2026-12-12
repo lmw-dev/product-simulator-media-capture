@@ -2,107 +2,56 @@
 /**
  * check-auth.js
  *
- * 【本地预检】检查 playwright/.auth/state.json 中的 cookie 是否在本地未过期。
+ * 【本地预检】检查 Chrome 专用 Profile (ScriptSnapBot/Default/Cookies) 中的真实登录态，
+ * 并基于 Clerk 服务端最大 Session 寿命（Hobby 套餐默认 7 天）估算剩余有效期。
  *
- * ⚠️  重要限制：
- *   这是纯本地文件检查，不发任何网络请求。
- *   即使本检查「通过」，Clerk 服务端 session 也可能已被 revoke（如换设备登录、手动登出、
- *   服务端策略刷新等）。最终有效性只有实际运行 runner 才能确认。
- *
- * 用途：快速排查「文件缺失」或「cookie 过期」这两种明显问题。
- *
- * 使用：
+ * 用法：
  *   node src/check-auth.js
  *   npm run auth:check
  *
  * 退出码：
- *   0 = 本地 cookie 未过期（不代表服务端 session 有效）
- *   1 = 文件不存在 / cookie 已在本地过期
+ *   0 = 当前 Session 在有效期内（或已配置 Clerk Sign-in Token 自动续登）
+ *   1 = Profile 缺失 / Cookie 缺失 / 已超期且未配置自动续登
  */
 
 const fs = require('fs');
 const path = require('path');
-const config = require('./config/app-config');
+const { readChromeProfileAuthStatus } = require('./core/clerk-auth');
 
-const storageStatePath = config.storageStatePath;
-
-console.log(`\n[auth:check] 检查 auth state...`);
-console.log(`[auth:check] 路径: ${storageStatePath}\n`);
-
-if (!fs.existsSync(storageStatePath)) {
-  console.error(`[auth:check] ❌ 文件不存在`);
-  console.error(`\n  请先运行: node src/capture-auth-state.js\n`);
-  process.exit(1);
-}
-
-let state;
-try {
-  state = JSON.parse(fs.readFileSync(storageStatePath, 'utf-8'));
-} catch (e) {
-  console.error(`[auth:check] ❌ 文件解析失败: ${e.message}`);
-  process.exit(1);
-}
-
-const now = Date.now() / 1000;
-const cookies = state.cookies || [];
-
-// Key cookies to check
-const checks = [
-  { name: '__session',      domain: 'script-snap.com', label: 'Script Snap Session' },
-  { name: '__client',       domain: 'clerk.script-snap.com', label: 'Clerk Client Token' },
-  { name: '__client_uat',   domain: 'script-snap.com', label: 'Clerk UAT' },
-];
-
-let allValid = true;
-
-for (const check of checks) {
-  const cookie = cookies.find(c => c.name === check.name && c.domain.includes(check.domain.split('.')[0]));
-  if (!cookie) {
-    console.log(`  ⚠️  ${check.label} (${check.name}): 未找到`);
-    allValid = false;
-    continue;
-  }
-
-  const expires = cookie.expires;
-  if (expires === -1) {
-    console.log(`  ✅  ${check.label} (${check.name}): Session cookie (no expiry)`);
-    continue;
-  }
-
-  if (expires > now) {
-    const daysLeft  = Math.floor((expires - now) / 86400);
-    const hoursLeft = Math.floor(((expires - now) % 86400) / 3600);
-    const expiryDate = new Date(expires * 1000).toLocaleDateString('zh-CN');
-    console.log(`  ✅  ${check.label} (${check.name}): 有效，剩 ${daysLeft}天 ${hoursLeft}小时 (到期: ${expiryDate})`);
-  } else {
-    const expiredAgo = Math.floor((now - expires) / 3600);
-    console.log(`  ❌  ${check.label} (${check.name}): 已过期 ${expiredAgo} 小时前`);
-    allValid = false;
+const latestMetaPath = path.join(__dirname, '..', 'outputs', 'latest-run-meta.json');
+let latestMeta = null;
+if (fs.existsSync(latestMetaPath)) {
+  try {
+    latestMeta = JSON.parse(fs.readFileSync(latestMetaPath, 'utf-8'));
+  } catch {
+    latestMeta = null;
   }
 }
 
-// Check script-snap Clerk cookie count
-const scriptSnapCookies = cookies.filter(c => c.domain.includes('script-snap'));
-console.log(`\n[auth:check] Script Snap 相关 cookie 数量: ${scriptSnapCookies.length}`);
+const status = readChromeProfileAuthStatus({ latestMeta });
 
-if (allValid) {
-  const sessionCookie = cookies.find(c => c.name === '__session' && c.domain.includes('script-snap'));
-  if (sessionCookie && sessionCookie.expires > now) {
-    const daysLeft = Math.floor((sessionCookie.expires - now) / 86400);
-    console.log(`\n[auth:check] ✅ 本地 cookie 未过期（剩约 ${daysLeft} 天）`);
-    console.log(`[auth:check] ⚠️  注意：这只是本地文件检查，不验证服务端 session。`);
-    console.log(`[auth:check]    如果 runner 仍被跳转到登录页，说明服务端 session 已被 revoke。`);
-    console.log(`[auth:check]    解决方式：重新采集 auth state。`);
-    console.log(`\n  重新采集（如 runner 报 AUTH REQUIRED）：`);
-    console.log(`  node src/capture-auth-state.js`);
-    console.log(`\n  运行分析（如确认 session 有效）：`);
-    console.log(`  node src/run-single-analysis.js --url "<YouTube URL>"\n`);
-  }
+console.log('\n[auth:check] 检查 Chrome 专用 Profile 真实登录态...');
+console.log(`[auth:check] Profile 路径: ${status.profilePath}`);
+console.log(`[auth:check] 自动续登 (Clerk Sign-in Token): ${status.autoRefreshEnabled ? '✅ 已配置' : '⚠️ 未配置'}\n`);
+
+if (status.sessionCreatedAt) {
+  console.log(`  锚点 Cookie : ${status.anchorCookie}`);
+  console.log(`  登录时间    : ${status.sessionCreatedAt}`);
+  console.log(`  预计过期    : ${status.estimatedExpiryAt} (按 ${status.sessionMaxDays} 天上限估算)`);
+  console.log(`  剩余时间    : ${status.daysLeft} 天 (${status.hoursLeft} 小时)`);
+  console.log(`  相关 Cookie : ${status.cookieCount} 个 (核心 ${status.relevantCookieCount} 个)`);
+}
+
+if (status.reason) {
+  console.log(`  状态说明    : ${status.reason}`);
+}
+
+if (status.valid) {
+  console.log('\n[auth:check] ✅ 登录态可用。\n');
   process.exit(0);
 } else {
-  console.log(`\n[auth:check] ❌ 本地 cookie 已过期或文件不完整`);
-  console.log(`[auth:check]    必须重新采集 auth state。`);
-  console.log(`\n  重新采集：`);
-  console.log(`  node src/capture-auth-state.js\n`);
+  console.log('\n[auth:check] ❌ 登录态不可用或已超过 Clerk 7 天上限。');
+  console.log('  推荐方式（彻底免人工）：在 .env 中配置 CLERK_SECRET_KEY 与 CLERK_BOT_USER_ID 启用自动续登');
+  console.log('  手动方式（临时刷新）  ：node src/capture-auth-state.js\n');
   process.exit(1);
 }
